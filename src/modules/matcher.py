@@ -7,6 +7,44 @@ import re
 class JobMatcher:
     """Calculates how well a job matches user's profile."""
     
+    # Words that turn a plausible title into a different job. Checked before any
+    # role-family match, because "Data Scientist" contains "data".
+    OFF_ROLE_WORDS = (
+        'scientist', 'engineer', 'developer', 'architect', 'consultant', 'technician',
+        'administrator', 'programmer', 'recruiter', 'tester', 'designer', 'auditor',
+        'accountant', 'sales', 'marketing executive', 'trainer', 'intern',
+    )
+    # The word that makes a title an analyst-type role.
+    HEAD_NOUNS = {'analyst', 'analysts', 'executive', 'specialist', 'associate'}
+    # "Executive" only counts in these families: "MIS Executive" yes, "Operations Executive" no.
+    EXECUTIVE_TOPICS = {'mis', 'reporting', 'analytics'}
+    # Topic words that decide which kind of analyst it is. Order matters only for scoring.
+    TOPIC_SCORES = (
+        (('data',), 95),
+        (('bi',), 95),
+        (('analytics',), 92),
+        (('mis',), 95),
+        (('reporting',), 95),
+        (('insights',), 88),
+        (('workforce',), 90),
+        (('wfm',), 90),
+        (('operations',), 85),
+    )
+    # Word-level expansions so word order and abbreviations stop mattering.
+    TITLE_EXPANSIONS = (
+        (r'\bmgmt\b', 'management'),
+        (r'\bmanagement information systems?\b', 'mis'),
+        (r'\bmis\b', 'mis'),
+        (r'\bbusiness intelligence\b', 'bi'),
+        (r'\bintelligence\b', 'bi'),
+        (r'\bpower\s*bi\b', 'bi'),
+        (r'\banalytics?\b', 'analytics'),
+        (r'\banalysis\b', 'analytics'),
+        (r'\breport(s|ing)?\b', 'reporting'),
+        (r'\breport\b', 'reporting'),
+        (r'\bsr\b', 'senior'),
+    )
+
     def __init__(self, config_path='config/config.json'):
         with open(config_path, 'r') as f:
             self.config = json.load(f)
@@ -91,6 +129,36 @@ class JobMatcher:
             'tools': ['git', 'microsoft office', 'google sheets']
         }
     
+    @classmethod
+    def normalize_title(cls, title: str) -> str:
+        """Lower-case, expand abbreviations and drop punctuation so word order cannot hide a role."""
+        text = re.sub(r'[^a-z0-9+ ]+', ' ', str(title or '').lower())
+        text = re.sub(r'\s+', ' ', text).strip()
+        for pattern, replacement in cls.TITLE_EXPANSIONS:
+            text = re.sub(pattern, replacement, text)
+        return re.sub(r'\s+', ' ', text).strip()
+
+    @classmethod
+    def title_family(cls, title: str) -> tuple[int, str]:
+        """Return (score, family name) for a title, or (0, reason) when it is not a target role."""
+        text = cls.normalize_title(title)
+        words = set(text.split())
+        if not words:
+            return 0, ''
+        blocked = next((word for word in cls.OFF_ROLE_WORDS if cls._contains_term(text, word)), '')
+        if blocked:
+            return 0, f"a {blocked} role"
+        if not (words & cls.HEAD_NOUNS):
+            return 0, ''
+        for topics, score in cls.TOPIC_SCORES:
+            present = [topic for topic in topics if topic in words]
+            if not present:
+                continue
+            if words & {'executive'} and not (set(present) & cls.EXECUTIVE_TOPICS):
+                return 0, f"an {' + '.join(present)} executive role"
+            return score, ' + '.join(present)
+        return 0, ''
+
     def should_exclude(self, job_title, job_description=''):
         """Check if job should be excluded."""
         text = f"{job_title} {job_description}".lower()
@@ -169,9 +237,16 @@ class JobMatcher:
                 if keyword in job_title_lower:
                     title_score = max(title_score, score)
         
-        # Require an actual target-role title; title-only cards must not earn skills credit.
+        # Nothing matched the literal role phrases, so fall back to a word-level reading of
+        # the title. This is what stops "Analyst - Business Intelligence" or
+        # "Management Information System Executive" being thrown away as "outside target roles".
         if title_score == 0:
-            return 0, [], 'skip', 'Title is outside the target analyst/BI/MIS/reporting roles'
+            family_score, family = self.title_family(job_title)
+            if family_score == 0:
+                return 0, [], 'skip', (
+                    f"Title reads as {family or 'an unrelated role'}, not one of the target "
+                    f"analyst/BI/MIS/reporting families")
+            title_score = family_score
         if self._contains_term(job_title_lower, 'junior'):
             title_score = min(100, title_score + 10)
         if self._contains_term(job_title_lower, 'analyst'):

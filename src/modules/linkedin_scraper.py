@@ -6,6 +6,7 @@ remain with the user in Sam Career Studio.
 """
 from __future__ import annotations
 
+import random
 import re
 import time
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ class LinkedInScraper:
     """Collect current public LinkedIn job cards without account automation."""
 
     LOCATIONS = ("Kolkata", "Bengaluru", "Hyderabad", "Remote", "India")
+    RATE_LIMIT_RETRIES = 2
+    # A 429 means "slow down", not "stop": wait, retry, and only then give up on that query.
+    BASE_BACKOFF_SECONDS = 8
     ENDPOINT = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
     USER_AGENT = "SamCareerDiscovery/2.0 (+personal job research)"
 
@@ -66,6 +70,32 @@ class LinkedInScraper:
             self.session.close()
         print("🌐 Public LinkedIn discovery session closed")
 
+    def _get_with_backoff(self, keyword: str, location: str):
+        """Fetch one page, waiting out rate limits before declaring the query blocked."""
+        for attempt in range(self.RATE_LIMIT_RETRIES + 1):
+            response = self.session.get(
+                self.ENDPOINT,
+                params={"keywords": keyword, "location": location, "f_TPR": "r86400", "start": 0},
+                timeout=30,
+            )
+            if response.status_code != 429:
+                return response
+            if attempt == self.RATE_LIMIT_RETRIES:
+                break
+            wait = self.BASE_BACKOFF_SECONDS * (attempt + 1) + random.uniform(0, 3)
+            retry_after = response.headers.get("Retry-After", "")
+            if retry_after.isdigit():
+                wait = min(90, max(wait, float(retry_after)))
+            print(f"⏳ LinkedIn/{keyword}/{location}: rate limited, retrying in {wait:.0f}s "
+                  f"(attempt {attempt + 2}/{self.RATE_LIMIT_RETRIES + 1})")
+            time.sleep(wait)
+        message = (f"LinkedIn/{keyword}/{location}: still rate limited after "
+                   f"{self.RATE_LIMIT_RETRIES + 1} attempts; next hour will pick it up")
+        self.errors.append(message)
+        print(f"⚠️ {message}")
+        time.sleep(3)
+        return None
+
     def search_jobs(self, keyword="Data Analyst", max_jobs=10):
         """Return canonical, source-dated public cards posted in the past 24 hours."""
         if not self.session:
@@ -80,21 +110,8 @@ class LinkedInScraper:
                 break
             location_added = 0
             try:
-                response = self.session.get(
-                    self.ENDPOINT,
-                    params={
-                        "keywords": keyword,
-                        "location": location,
-                        "f_TPR": "r86400",
-                        "start": 0,
-                    },
-                    timeout=30,
-                )
-                if response.status_code == 429:
-                    message = f"LinkedIn/{keyword}/{location}: rate limited"
-                    self.errors.append(message)
-                    print(f"⚠️ {message}; moving to the next query")
-                    time.sleep(4)
+                response = self._get_with_backoff(keyword, location)
+                if response is None:
                     continue
                 response.raise_for_status()
                 soup = BeautifulSoup(response.text, "html.parser")
@@ -126,7 +143,7 @@ class LinkedInScraper:
                     location_added += 1
                     if len(jobs) >= max_jobs or location_added >= per_location:
                         break
-                time.sleep(1.4)
+                time.sleep(1.4 + random.uniform(0, 0.8))
             except Exception as exc:
                 message = f"LinkedIn/{keyword}/{location}: {type(exc).__name__}: {str(exc)[:120]}"
                 self.errors.append(message)

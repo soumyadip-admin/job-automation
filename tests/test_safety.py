@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from src.modules.email_parser import EmailParser
@@ -146,3 +147,167 @@ Join WhatsApp: https://whatsapp.com/channel/example'''
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TitleFamilyTests(unittest.TestCase):
+    """Word order and abbreviations must not hide a target role — or invent one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.matcher = JobMatcher('config/config.json')
+
+    def _recommendation(self, title, description=''):
+        return self.matcher.calculate_score(title, description)[2]
+
+    def test_business_intelligence_in_any_word_order_is_kept(self):
+        for title in ('Analyst - Business Intelligence', 'BI Analyst',
+                      'Business Intelligence Analyst', 'Analyst, Business Intelligence'):
+            self.assertNotEqual(self._recommendation(title), 'skip', title)
+
+    def test_spelled_out_mis_is_kept(self):
+        for title in ('Management Information System Executive',
+                      'Management Information Systems Analyst', 'MIS Executive', 'MIS Analyst'):
+            self.assertNotEqual(self._recommendation(title), 'skip', title)
+
+    def test_reporting_and_insights_titles_are_kept(self):
+        for title in ('Analyst, Client Reporting', 'IND_Analyst Cost Insights & Reporting',
+                      'Reporting Analyst', 'Reporting Executive', 'Insights Analyst'):
+            self.assertNotEqual(self._recommendation(title), 'skip', title)
+
+    def test_off_role_titles_are_still_skipped(self):
+        for title in ('Data Scientist', 'Data Engineer', 'Analytics Engineer',
+                      'Enterprise Resources Planning Technical Consultant',
+                      'MA&MR Analyst', 'Business Analyst', 'Healthcare Analytics',
+                      'Operations Executive (RNCC)'):
+            self.assertEqual(self._recommendation(title), 'skip', title)
+
+    def test_seniority_and_support_exclusions_still_win(self):
+        self.assertEqual(self._recommendation('Senior Data Analyst'), 'exclude')
+        self.assertEqual(self._recommendation('Customer Service Executive'), 'exclude')
+        self.assertEqual(self._recommendation('Walkin Drive - MIS- Sr. Analyst'), 'exclude')
+
+    def test_skip_reason_names_what_it_saw(self):
+        _, _, recommendation, reason = self.matcher.calculate_score('Data Scientist', '')
+        self.assertEqual(recommendation, 'skip')
+        self.assertIn('scientist', reason.lower())
+
+
+class DegradedSourceTests(unittest.TestCase):
+    """A revoked App Password must degrade one source, never fail the whole run."""
+
+    def test_authentication_failure_is_classified(self):
+        import imaplib
+        from src.modules.email_parser import EmailAuthError, EmailParser
+
+        parser = EmailParser()
+        parser.gmail_user = 'sam@example.com'
+        parser.gmail_app_password = 'x' * 16
+        parser.enabled = True
+        with patch('src.modules.email_parser.imaplib.IMAP4_SSL') as imap:
+            imap.return_value.login.side_effect = imaplib.IMAP4.error(
+                b'[AUTHENTICATIONFAILED] Invalid credentials (Failure)')
+            with self.assertRaises(EmailAuthError):
+                parser.connect()
+        self.assertIn('App Password', EmailAuthError.FIX)
+
+    def test_missing_credentials_return_no_jobs_instead_of_crashing(self):
+        from src.modules.email_parser import EmailParser
+
+        parser = EmailParser()
+        parser.gmail_user = ''
+        parser.gmail_app_password = ''
+        parser.enabled = False
+        self.assertEqual(parser.get_all_jobs(), [])
+        self.assertTrue(parser.errors)
+
+    def test_email_body_is_fetched_without_marking_it_read(self):
+        import imaplib
+        from src.modules.email_parser import EmailParser
+
+        parser = EmailParser()
+        parser.mail = Mock()
+        parser.mail.fetch.return_value = ('OK', [(b'1 (BODY[] {5}', b'From: naukri.com\r\n\r\n')])
+        parser.parse_email(b'1')
+        args = parser.mail.fetch.call_args[0]
+        self.assertIn('PEEK', args[1])
+
+    def test_warnings_keep_the_run_green_and_failures_do_not(self):
+        automation = JobAutomation.__new__(JobAutomation)
+        automation.failures = []
+        automation.warnings = ['Gmail rejected the App Password']
+        self.assertEqual(automation.exit_code(), 0)
+        automation.failures = ['Required Google Sheets connection failed']
+        self.assertEqual(automation.exit_code(), 1)
+
+    def test_step_summary_is_written_when_github_asks_for_one(self):
+        import os
+        import tempfile
+        automation = JobAutomation.__new__(JobAutomation)
+        automation.logger = Mock()
+        automation.stats = {'scanned': 12, 'saved': 2, 'review': 0, 'skipped': 9,
+                            'duplicates': 1, 'errors': 0}
+        automation.new_jobs = [{'title': 'Data Analyst', 'company': 'Acme',
+                                'url': 'https://example.com/job/1', 'location': 'Kolkata'}]
+        automation.warnings = ['Gmail rejected the App Password']
+        automation.failures = []
+        with tempfile.NamedTemporaryFile('r+', suffix='.md', delete=False) as handle:
+            path = handle.name
+        try:
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': path}):
+                automation.write_step_summary()
+            body = Path(path).read_text(encoding="utf-8")
+        finally:
+            os.unlink(path)
+        self.assertIn('SAM Career discovery', body)
+        self.assertIn('Data Analyst', body)
+        self.assertIn('App Password', body)
+        self.assertIn('No application was submitted automatically', body)
+        self.assertNotIn('Applied', body)
+
+
+class DegradedRunTests(unittest.TestCase):
+    """End-to-end: a rejected App Password must not turn the hourly run red."""
+
+    def _automation(self):
+        automation = JobAutomation.__new__(JobAutomation)
+        automation.logger = Mock()
+        automation.stats = {'scanned': 0, 'saved': 0, 'review': 0, 'skipped': 0,
+                            'duplicates': 0, 'errors': 0}
+        automation.failures = []
+        automation.warnings = []
+        automation.new_jobs = []
+        automation.linkedin = Mock(errors=[])
+        automation.telegram_source = Mock(errors=[], successful_channels=6,
+                                          scanned_posts=10, collect_public=lambda **_: [])
+        automation.telegram_inbox = Mock(collect_forwarded=lambda: [])
+        automation.email_parser = Mock(errors=[])
+
+        def no_email(**_kwargs):
+            from src.modules.email_parser import EmailAuthError
+            automation.email_parser.errors = []
+            raise EmailAuthError('Gmail rejected the credentials')
+
+        automation.email_parser.get_all_jobs.side_effect = no_email
+        automation.notifier = Mock()
+        automation.sheets = FakeSheets()
+        return automation
+
+    def test_gmail_auth_failure_is_a_warning_and_the_run_stays_green(self):
+        automation = self._automation()
+        automation.run_email_search()
+        self.assertEqual(len(automation.warnings), 1)
+        self.assertEqual(automation.failures, [])
+        self.assertEqual(automation.exit_code(), 0)
+        self.assertIn('skipped', automation.warnings[0].lower())
+        self.assertIn('gmail', automation.warnings[0].lower())
+
+    def test_summary_still_goes_out_when_a_source_is_degraded(self):
+        automation = self._automation()
+        automation.run_email_search()
+        automation.send_telegram_summary()
+        automation.notifier.send_summary.assert_called_once()
+
+    def test_required_source_failure_is_still_red(self):
+        automation = self._automation()
+        automation._fail('Required Google Sheets connection failed')
+        self.assertEqual(automation.exit_code(), 1)
