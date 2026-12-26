@@ -7,10 +7,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Apply the verified patch
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Apply the verified code-only patch
         run: |
-          curl -fsSL -o /tmp/f.patch https://raw.githubusercontent.com/soumyadip-admin/sam-career-studio/main/handoff/job-automation-fix.patch
+          curl -fsSL -o /tmp/f.patch https://raw.githubusercontent.com/soumyadip-admin/sam-career-studio/main/handoff/job-automation-fix-code.patch
           git apply /tmp/f.patch
+          git checkout -- .github/workflows || true
+          git status --short
+      - name: Prove the fix with the test suite
+        run: |
+          pip install -q -r requirements.txt
+          python -m unittest discover -s tests -v
       - name: Push a branch
         run: |
           git config user.name "SAM discovery fix"
