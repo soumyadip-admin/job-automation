@@ -1,0 +1,33 @@
+name: Apply discovery fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Download and apply the patch
+        run: |
+          curl -fsSL -o /tmp/fix.patch https://raw.githubusercontent.com/soumyadip-admin/sam-career-studio/main/handoff/job-automation-fix.patch
+          git apply --check /tmp/fix.patch
+          git apply /tmp/fix.patch
+          git status --short
+      - name: Prove the fix with the test suite
+        run: |
+          pip install -q -r requirements.txt
+          python -m unittest discover -s tests -v
+      - name: Commit and push to main
+        run: |
+          git config user.name "SAM discovery fix"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -m "Fix the red hourly run: Gmail auth is a warning, real target titles stop being skipped"
+          git push origin HEAD:main
