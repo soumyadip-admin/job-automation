@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.modules.email_parser import EmailParser
+from src.modules.email_parser import EmailAuthError, EmailParser
 from src.modules.linkedin_scraper import LinkedInScraper
 from src.modules.matcher import JobMatcher
 from src.modules.sheets_manager import SheetsManager
@@ -39,7 +39,8 @@ class JobAutomation:
         )
         self.notifier = TelegramNotifier()
         self.stats = {"scanned": 0, "saved": 0, "review": 0, "skipped": 0, "duplicates": 0, "errors": 0}
-        self.failures: list[str] = []
+        self.failures: list[str] = []   # a required source broke: the run must fail
+        self.warnings: list[str] = []   # an optional source degraded: report it, keep going
         self.new_jobs: list[dict] = []
 
         self.log_dir = Path("logs")
@@ -52,9 +53,18 @@ class JobAutomation:
         self.logger = logging.getLogger(__name__)
 
     def _fail(self, message: str):
+        """A required step failed: annotate the Actions run and make it red."""
         self.failures.append(message)
         self.stats["errors"] += 1
         self.logger.error(message)
+        print(f"::error title=Discovery step failed::{message}")
+
+    def _warn(self, message: str, fix: str = ""):
+        """An optional source degraded. Say it plainly, keep the run green, never hide it."""
+        self.warnings.append(message)
+        self.logger.warning(message)
+        suffix = f" Fix: {fix}" if fix else ""
+        print(f"::warning title=Source degraded::{message}{suffix}")
 
     def initialize(self):
         """Require a verified Sheet connection before any collection begins."""
@@ -165,11 +175,17 @@ class JobAutomation:
             jobs = self.email_parser.get_all_jobs(days_back=1, max_emails=30)
             for job in jobs:
                 self.process_job(job)
-            if self.email_parser.errors:
-                for error in self.email_parser.errors:
-                    self._fail(error)
+            if not jobs:
+                print("ℹ️ No Naukri alerts matched in the last 24 hours")
+            for error in self.email_parser.errors:
+                self._warn(error)
+        except EmailAuthError as exc:
+            # A revoked App Password is a credential problem, not a discovery failure: the
+            # other sources still run, the summary still goes out, and the fix is printed.
+            self._warn(f"Naukri email discovery skipped: {exc}", EmailAuthError.FIX)
         except Exception as exc:
-            self._fail(f"Naukri email discovery failed: {type(exc).__name__}: {exc}")
+            self._warn(f"Naukri email discovery failed: {type(exc).__name__}: {exc}",
+                       "Check the IMAP settings and the GMAIL_APP_PASSWORD secret.")
 
     def send_telegram_summary(self):
         try:
@@ -177,6 +193,10 @@ class JobAutomation:
             print("✅ Truthful hourly Telegram summary sent")
         except Exception as exc:
             self._fail(f"Telegram summary failed: {type(exc).__name__}: {exc}")
+
+    def exit_code(self) -> int:
+        """Red only when a required source broke; a degraded optional source stays a warning."""
+        return 1 if self.failures else 0
 
     def cleanup(self):
         self.linkedin.close()
@@ -187,7 +207,45 @@ class JobAutomation:
         print("=" * 60)
         for key, value in self.stats.items():
             print(f"{key.title():18} {value}")
+        for warning in self.warnings:
+            print(f"⚠️ {warning}")
         print("ℹ️ No external applications were submitted.")
+        self.write_step_summary()
+
+    def write_step_summary(self):
+        """Publish the run report where GitHub shows it, so the number is never a guess."""
+        path = os.getenv("GITHUB_STEP_SUMMARY")
+        if not path:
+            return
+        rows = "\n".join(f"| {key.title()} | {value} |" for key, value in self.stats.items())
+        lines = [
+            "## SAM Career discovery",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            rows,
+            "",
+            f"**Saved jobs:** {len(self.new_jobs)} · **Warnings:** {len(self.warnings)} · "
+            f"**Failures:** {len(self.failures)}",
+            "",
+            "No application was submitted automatically.",
+        ]
+        if self.new_jobs:
+            lines += ["", "### New candidates", ""]
+            for job in self.new_jobs[:15]:
+                lines.append(f"- [{job.get('title') or 'Job'}]({job.get('url') or ''}) — "
+                             f"{job.get('company') or 'company not supplied'} · {job.get('location') or 'India'}")
+        if self.warnings:
+            lines += ["", "### Sources that need attention", ""]
+            lines += [f"- {warning}" for warning in self.warnings]
+        if self.failures:
+            lines += ["", "### Failures", ""]
+            lines += [f"- {failure}" for failure in self.failures]
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            self.logger.warning("Could not write the step summary: %s", exc)
 
     def run(self):
         try:
@@ -199,7 +257,7 @@ class JobAutomation:
             self.run_telegram_inbox()
             self.print_summary()
             self.send_telegram_summary()
-            return 1 if self.failures else 0
+            return self.exit_code()
         except Exception as exc:
             self._fail(f"Fatal automation failure: {type(exc).__name__}: {exc}")
             return 1

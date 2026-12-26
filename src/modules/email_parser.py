@@ -17,6 +17,14 @@ from urllib.parse import urlsplit, urlunsplit
 from bs4 import BeautifulSoup
 
 
+class EmailAuthError(RuntimeError):
+    """The mailbox refused the credentials. Retrying will not help until the secret is fixed."""
+
+    FIX = ("Create a new Gmail App Password at https://myaccount.google.com/apppasswords "
+           "(16 characters, no spaces; requires 2-Step Verification), then update the repository "
+           "secret GMAIL_APP_PASSWORD and the GMAIL_ADDRESS secret if the account changed.")
+
+
 class EmailParser:
     TRUSTED_SENDER = "naukri.com"
     TITLE_TERMS = re.compile(r"\b(analyst|analytics|business intelligence|power bi|mis|reporting|workforce|wfm)\b", re.I)
@@ -49,6 +57,7 @@ class EmailParser:
             return ""
 
     def connect(self) -> bool:
+        """Open the inbox read-only. Raises EmailAuthError when the credentials are refused."""
         if not self.enabled:
             self.errors.append("Gmail credentials are not configured")
             return False
@@ -60,7 +69,16 @@ class EmailParser:
                 raise RuntimeError("could not open inbox read-only")
             print("✅ Connected to Gmail in read-only mode")
             return True
-        except Exception as exc:
+        except imaplib.IMAP4.error as exc:
+            text = str(exc)
+            self.mail = None
+            if "AUTHENTICATIONFAILED" in text.upper() or "INVALID CREDENTIALS" in text.upper():
+                raise EmailAuthError(
+                    f"Gmail rejected the credentials for {self.gmail_user}: {text}") from exc
+            self.errors.append(f"Gmail connection failed: {type(exc).__name__}: {text}")
+            return False
+        except (OSError, RuntimeError) as exc:
+            self.mail = None
             self.errors.append(f"Gmail connection failed: {type(exc).__name__}: {exc}")
             return False
 
@@ -97,7 +115,8 @@ class EmailParser:
         return html_parts[0] if html_parts else (candidates[0][1] if candidates else "")
 
     def parse_email(self, email_id):
-        status, data = self.mail.fetch(email_id, "(RFC822)")
+        # BODY.PEEK leaves the message unread: this reader must not change the mailbox.
+        status, data = self.mail.fetch(email_id, "(BODY.PEEK[])")
         if status != "OK" or not data or not isinstance(data[0], tuple):
             raise RuntimeError(f"could not fetch email {email_id!r}")
         message = email.message_from_bytes(data[0][1])
@@ -142,8 +161,9 @@ class EmailParser:
         return jobs
 
     def get_all_jobs(self, days_back=1, max_emails=30):
+        """Read recent alerts. Returns [] and records the reason instead of crashing the run."""
         if not self.connect():
-            raise RuntimeError(self.errors[-1])
+            return []
         jobs, seen = [], set()
         try:
             email_ids = self.search_naukri_emails(days_back=days_back, max_emails=max_emails)
